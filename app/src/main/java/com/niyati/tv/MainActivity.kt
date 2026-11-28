@@ -9,6 +9,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import org.json.JSONArray
 import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Matrix
@@ -589,7 +590,7 @@ class MainActivity : Activity() {
     private var tickerMatch: MatchItem? = null
 
     // ---- Firebase parts (only the nodes the app needs, not the whole database) ----
-    private val parts = HashMap<String, DataSnapshot>()
+    private val parts = HashMap<String, DbNode>()
     private val listeners = mutableListOf<Pair<DatabaseReference, ValueEventListener>>()
 
     // ---- in-app update ----
@@ -848,14 +849,6 @@ class MainActivity : Activity() {
 
         rootRef = database.reference
 
-        // keep only these nodes in the local cache (never the codes / stats / presence)
-        for (node in listOf("settings", "packages", "channels", "matches", "epg")) {
-            try {
-                rootRef.child(node).keepSynced(true)
-            } catch (_: Exception) {
-            }
-        }
-
         favorites.addAll(prefs.getStringSet("favorites", emptySet()) ?: emptySet())
 
         buildInterface()
@@ -871,7 +864,7 @@ class MainActivity : Activity() {
             mainHandler.postDelayed(splashRunnable, 1800)
         }
 
-        startFirebase()
+        startData()
 
         startPresence()
 
@@ -3824,7 +3817,49 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun startFirebase() {
+    // =========================
+    // Data source: Firebase (default), Cloudflare, or Cloudflare with Firebase as backup
+    // =========================
+
+    private val cloudUrl = "https://niyati-cloud-api.hussenwww1010.workers.dev"
+
+    // 0 = Firebase, 1 = Cloudflare, 2 = automatic (Cloudflare first, Firebase if it fails)
+    private var dataMode = 0
+    private var firebaseStarted = false
+    private var cloudStarted = false
+    private var cloudFailures = 0
+    private var cloudEtag: String? = null
+    private var cloudEpgEtag: String? = null
+
+    private class CloudReply(val code: Int, val body: String?, val etag: String?, val dateMs: Long)
+
+    private val cloudRunnable = object : Runnable {
+
+        override fun run() {
+
+            cloudPoll()
+
+            mainHandler.postDelayed(this, 2 * 60 * 1000L)
+        }
+    }
+
+    private val cloudEpgRunnable = object : Runnable {
+
+        override fun run() {
+
+            cloudEpgPoll()
+
+            mainHandler.postDelayed(this, 10 * 60 * 1000L)
+        }
+    }
+
+    private val cloudFallbackCheck = Runnable {
+        if (!dataReady && !firebaseStarted) {
+            startFirebase()
+        }
+    }
+
+    private fun startData() {
 
         showSkeleton(packagesList, 6)
 
@@ -3832,13 +3867,65 @@ class MainActivity : Activity() {
 
         mainHandler.postDelayed(loadTimeout, 12000)
 
+        dataMode = prefs.getInt("data_mode", 0).coerceIn(0, 2)
+
+        if (dataMode == 0) {
+            startFirebase()
+            return
+        }
+
+        cloudStarted = true
+
+        // the last copy opens the lists at once, then Cloudflare brings the new data
+        loadCloudCache()
+
+        resumeCloud()
+
+        if (dataMode == 2) {
+            mainHandler.postDelayed(cloudFallbackCheck, 8000L)
+        }
+    }
+
+    private fun resumeCloud() {
+
+        if (!cloudStarted) {
+            return
+        }
+
+        mainHandler.removeCallbacks(cloudRunnable)
+        mainHandler.removeCallbacks(cloudEpgRunnable)
+        mainHandler.post(cloudRunnable)
+        mainHandler.post(cloudEpgRunnable)
+    }
+
+    private fun pauseCloud() {
+        mainHandler.removeCallbacks(cloudRunnable)
+        mainHandler.removeCallbacks(cloudEpgRunnable)
+    }
+
+    private fun startFirebase() {
+
+        if (firebaseStarted) {
+            return
+        }
+
+        firebaseStarted = true
+
+        // keep only these nodes in the local cache (never the codes / stats / presence)
+        for (node in listOf("settings", "packages", "channels", "matches", "epg")) {
+            try {
+                rootRef.child(node).keepSynced(true)
+            } catch (_: Exception) {
+            }
+        }
+
         for (key in listOf("settings", "packages", "channels", "matches", "epg")) {
 
             val listener =
                 object : ValueEventListener {
 
                     override fun onDataChange(snapshot: DataSnapshot) {
-                        parts[key] = snapshot
+                        parts[key] = DbNode.fromSnapshot(snapshot)
                         onDataLoaded()
                     }
 
@@ -3853,6 +3940,220 @@ class MainActivity : Activity() {
 
             ref.addValueEventListener(listener)
         }
+    }
+
+    // Cloudflare works again: the Firebase data listeners are not needed any more
+    private fun stopFirebaseData() {
+
+        if (!firebaseStarted) {
+            return
+        }
+
+        listeners.forEach {
+            try {
+                it.first.removeEventListener(it.second)
+            } catch (_: Exception) {
+            }
+        }
+
+        listeners.clear()
+
+        firebaseStarted = false
+    }
+
+    private fun cloudFetch(path: String, etag: String?): CloudReply? {
+
+        var connection: HttpURLConnection? = null
+
+        return try {
+
+            connection = URL(cloudUrl + path).openConnection() as HttpURLConnection
+
+            connection.connectTimeout = 8000
+
+            connection.readTimeout = 12000
+
+            connection.setRequestProperty("Accept", "application/json")
+
+            if (etag != null) {
+                connection.setRequestProperty("If-None-Match", etag)
+            }
+
+            val code = connection.responseCode
+
+            val body =
+                if (code == 200) {
+                    connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                } else {
+                    null
+                }
+
+            CloudReply(code, body, connection.getHeaderField("ETag"), connection.date)
+
+        } catch (_: Exception) {
+
+            null
+
+        } finally {
+
+            connection?.disconnect()
+        }
+    }
+
+    private fun parseCloudConfig(text: String): Map<String, DbNode>? =
+        try {
+
+            val root = JSONObject(text)
+
+            listOf("settings", "packages", "channels", "matches").associateWith { DbNode.fromJson(it, root.opt(it)) }
+
+        } catch (_: Exception) {
+
+            null
+        }
+
+    private fun cloudPoll() {
+
+        val etag = cloudEtag
+
+        ioExecutor.execute {
+
+            val reply = cloudFetch("/api/config", etag)
+
+            val nodes = if (reply != null && reply.code == 200 && reply.body != null) parseCloudConfig(reply.body) else null
+
+            mainHandler.post { onCloudReply(reply, nodes) }
+        }
+    }
+
+    private fun onCloudReply(reply: CloudReply?, nodes: Map<String, DbNode>?) {
+
+        val ok = reply != null && (reply.code == 304 || (reply.code == 200 && nodes != null))
+
+        if (!ok) {
+
+            cloudFailures++
+
+            if (dataMode == 2 && cloudFailures >= 3 && !firebaseStarted) {
+                startFirebase()
+            }
+
+            if (dataMode == 1 && !dataReady && cloudFailures >= 2) {
+                onDataError()
+            }
+
+            return
+        }
+
+        cloudFailures = 0
+
+        // the time of the server (from the HTTP Date header)
+        if (reply != null && reply.dateMs > 0L) {
+            serverOffset = reply.dateMs - System.currentTimeMillis()
+        }
+
+        if (reply == null || reply.code == 304 || nodes == null) {
+            return
+        }
+
+        cloudEtag = reply.etag
+
+        parts.putAll(nodes)
+
+        saveCloudCache(reply.body ?: "")
+
+        prefs.edit().putString("cloud_etag", reply.etag).apply()
+
+        onDataLoaded()
+
+        // Cloudflare is the source again: the Firebase data listeners stop
+        if (dataMode == 2 && firebaseStarted) {
+            stopFirebaseData()
+        }
+    }
+
+    private fun cloudEpgPoll() {
+
+        val etag = cloudEpgEtag
+
+        ioExecutor.execute {
+
+            val reply = cloudFetch("/api/epg", etag)
+
+            if (reply != null && reply.code == 200 && reply.body != null) {
+
+                val node =
+                    try {
+                        DbNode.fromJson("epg", JSONObject(reply.body))
+                    } catch (_: Exception) {
+                        null
+                    }
+
+                if (node != null) {
+                    mainHandler.post {
+                        cloudEpgEtag = reply.etag
+                        parts["epg"] = node
+                        onDataLoaded()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun saveCloudCache(text: String) {
+
+        if (text.isEmpty()) {
+            return
+        }
+
+        ioExecutor.execute {
+            try {
+                File(filesDir, "cloud_config.json").writeText(text)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun loadCloudCache() {
+
+        try {
+
+            val file = File(filesDir, "cloud_config.json")
+
+            if (!file.exists()) {
+                return
+            }
+
+            val nodes = parseCloudConfig(file.readText()) ?: return
+
+            parts.putAll(nodes)
+
+            cloudEtag = prefs.getString("cloud_etag", null)
+
+            onDataLoaded()
+
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun dataModeName(): String =
+        when (prefs.getInt("data_mode", 0)) {
+            1 -> "Cloudflare"
+            2 -> "تلقائي"
+            else -> "Firebase"
+        }
+
+    // Firebase -> Cloudflare -> automatic (the screen restarts to use the new source)
+    private fun cycleDataMode() {
+
+        val next = (prefs.getInt("data_mode", 0) + 1) % 3
+
+        prefs.edit()
+            .putInt("data_mode", next)
+            .putBoolean("skip_splash_once", true)
+            .apply()
+
+        recreate()
     }
 
     private fun onDataError() {
@@ -3957,14 +4258,14 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun DataSnapshot.readString(key: String): String? =
+    private fun DbNode.readString(key: String): String? =
         child(key)
             .value
             ?.toString()
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
 
-    private fun DataSnapshot.readBool(key: String, default: Boolean): Boolean {
+    private fun DbNode.readBool(key: String, default: Boolean): Boolean {
 
         return when (val v = child(key).value) {
 
@@ -3978,7 +4279,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun DataSnapshot.readInt(key: String, default: Int): Int {
+    private fun DbNode.readInt(key: String, default: Int): Int {
 
         return when (val v = child(key).value) {
 
@@ -3990,7 +4291,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun parsePackages(snapshot: DataSnapshot?): List<PackageItem> {
+    private fun parsePackages(snapshot: DbNode?): List<PackageItem> {
 
         val result = mutableListOf<PackageItem>()
 
@@ -4016,7 +4317,7 @@ class MainActivity : Activity() {
         return result.sortedBy { it.order }
     }
 
-    private fun parseChannels(snapshot: DataSnapshot?): List<Channel> {
+    private fun parseChannels(snapshot: DbNode?): List<Channel> {
 
         val result = mutableListOf<Channel>()
 
@@ -4472,7 +4773,7 @@ class MainActivity : Activity() {
         return true
     }
 
-    private fun collectBackups(child: DataSnapshot): List<String> {
+    private fun collectBackups(child: DbNode): List<String> {
 
         val list = mutableListOf<String>()
 
@@ -4856,7 +5157,7 @@ class MainActivity : Activity() {
     }
 
     // optional Firebase settings: settings/weather_lat, weather_lon, weather_city
-    private fun readWeatherSettings(snapshot: DataSnapshot?) {
+    private fun readWeatherSettings(snapshot: DbNode?) {
 
         val settings = snapshot ?: return
 
@@ -5784,6 +6085,8 @@ class MainActivity : Activity() {
 
         row("📶", "استقرار البث", bufferModeName(), null, false) { cycleBufferMode() }
 
+        row("☁️", "مصدر البيانات", dataModeName(), null, false) { cycleDataMode() }
+
         row("⚡", "تسريع البث (أقرب للمباشر)", liveSpeedName(), null, false) { cycleLiveSpeed() }
 
         row("🖥", "التبديل التلقائي للسيرفر", "", { toggleAutoFallback(); autoFallback }, autoFallback, null)
@@ -6048,7 +6351,7 @@ class MainActivity : Activity() {
             0L
         }
 
-    private fun applyRemoteSettings(snapshot: DataSnapshot?) {
+    private fun applyRemoteSettings(snapshot: DbNode?) {
 
         val st = snapshot ?: return
 
@@ -6609,7 +6912,7 @@ class MainActivity : Activity() {
         return box
     }
 
-    private fun parseMatches(snapshot: DataSnapshot?): List<MatchItem> {
+    private fun parseMatches(snapshot: DbNode?): List<MatchItem> {
 
         val result = mutableListOf<MatchItem>()
 
@@ -6643,7 +6946,7 @@ class MainActivity : Activity() {
         return result.sortedBy { it.order }
     }
 
-    private fun updateMatches(snapshot: DataSnapshot?) {
+    private fun updateMatches(snapshot: DbNode?) {
 
         val newMatches = parseMatches(snapshot)
 
@@ -7576,7 +7879,7 @@ class MainActivity : Activity() {
     // =========================
 
     // a channel is "new" when new=true or it was added (addedAt) in the last 7 days
-    private fun isNewChannel(child: DataSnapshot): Boolean {
+    private fun isNewChannel(child: DbNode): Boolean {
 
         if (child.readBool("new", false)) {
             return true
@@ -9551,7 +9854,7 @@ class MainActivity : Activity() {
     // Audio: commentators
     // =========================
 
-    private fun collectAudios(child: DataSnapshot): List<AudioItem> {
+    private fun collectAudios(child: DbNode): List<AudioItem> {
 
         val list = mutableListOf<AudioItem>()
 
@@ -11064,7 +11367,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun parseEpg(node: DataSnapshot?): Map<String, List<Program>> {
+    private fun parseEpg(node: DbNode?): Map<String, List<Program>> {
 
         val result = HashMap<String, List<Program>>()
 
@@ -11094,7 +11397,7 @@ class MainActivity : Activity() {
         return result
     }
 
-    private fun updateEpg(node: DataSnapshot?) {
+    private fun updateEpg(node: DbNode?) {
 
         val parsed = parseEpg(node)
 
@@ -12666,9 +12969,44 @@ class MainActivity : Activity() {
     // Lifecycle
     // =========================
 
+    // fewer connections: after 45 seconds in the background the app lets go of its database connection
+    private var dbOffline = false
+
+    private val goOfflineRunnable = Runnable {
+
+        try {
+
+            if (::database.isInitialized) {
+                database.goOffline()
+                dbOffline = true
+            }
+
+        } catch (_: Exception) {
+        }
+    }
+
     override fun onStart() {
 
+        resumeCloud()
+
+
+        resumeCloud()
+
+
         super.onStart()
+
+        // back on the screen: the connection returns (the presence is written again by itself)
+        mainHandler.removeCallbacks(goOfflineRunnable)
+
+        if (dbOffline) {
+
+            try {
+                database.goOnline()
+            } catch (_: Exception) {
+            }
+
+            dbOffline = false
+        }
 
         if (::webView.isInitialized) {
             webView.onResume()
@@ -12697,7 +13035,15 @@ class MainActivity : Activity() {
 
     override fun onStop() {
 
+        pauseCloud()
+
+
+        pauseCloud()
+
+
         super.onStop()
+
+        mainHandler.postDelayed(goOfflineRunnable, 45_000L)
 
         if (::webView.isInitialized) {
             webView.onPause()
@@ -12719,6 +13065,12 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+
+        pauseCloud()
+
+
+        pauseCloud()
+
 
         mainHandler.removeCallbacksAndMessages(null)
 
@@ -12788,4 +13140,56 @@ private object Txt {
     const val NO_CHANNELS_SUB = "\u0644\u0647\u0630\u0647 \u0627\u0644\u0628\u0627\u0642\u0629 \u062d\u0627\u0644\u064a\u0627\u064b"
 
     const val NO_URL = "\u0647\u0630\u0647 \u0627\u0644\u0642\u0646\u0627\u0629 \u0644\u0627 \u062a\u062d\u062a\u0648\u064a \u0639\u0644\u0649 \u0631\u0627\u0628\u0637 \u0628\u062b \u062d\u0627\u0644\u064a\u0627\u064b"
+}
+
+
+// a read-only copy of a part of the database: it comes from Firebase or from the Cloudflare JSON
+class DbNode(val key: String?, val value: Any?, private val kids: List<DbNode>) {
+
+    val children: List<DbNode>
+        get() = kids
+
+    fun child(name: String): DbNode = kids.firstOrNull { it.key == name } ?: DbNode(name, null, emptyList())
+
+    companion object {
+
+        fun fromSnapshot(snapshot: DataSnapshot): DbNode =
+            if (snapshot.hasChildren()) {
+                DbNode(snapshot.key, null, snapshot.children.map { fromSnapshot(it) })
+            } else {
+                DbNode(snapshot.key, snapshot.value, emptyList())
+            }
+
+        // the same order as Firebase: whole numbers first, then the text keys
+        private val keyOrder =
+            Comparator<String> { a, b ->
+                val x = a.toIntOrNull()
+                val y = b.toIntOrNull()
+                when {
+                    x != null && y != null -> x.compareTo(y)
+                    x != null -> -1
+                    y != null -> 1
+                    else -> a.compareTo(b)
+                }
+            }
+
+        fun fromJson(key: String?, raw: Any?): DbNode =
+            when {
+                raw is JSONObject ->
+                    DbNode(
+                        key,
+                        null,
+                        raw.keys().asSequence().toList().sortedWith(keyOrder).map { fromJson(it, raw.opt(it)) }
+                    )
+
+                raw is JSONArray ->
+                    DbNode(key, null, (0 until raw.length()).map { fromJson(it.toString(), raw.opt(it)) })
+
+                raw == null || raw === JSONObject.NULL ->
+                    DbNode(key, null, emptyList())
+
+                else ->
+                    DbNode(key, raw, emptyList())
+            }
+    }
 }
