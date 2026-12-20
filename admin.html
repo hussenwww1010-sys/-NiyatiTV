@@ -84,17 +84,17 @@ function login(){
 auth.onAuthStateChanged(u => {
   $('#login').style.display = u ? 'none' : 'block';
   $('#app').style.display = u ? 'block' : 'none';
-  if (u) go(localStorage.getItem('tab') || 'channels');
+  if (u) { go(localStorage.getItem('tab') || 'channels'); startMirror(); }
 });
 
 // ---------------- التبويبات ----------------
-const TABS = [['channels','القنوات'],['packages','الباقات'],['matches','المباريات'],['news','الأخبار'],['settings','الإعدادات'],['reports','البلاغات'],['stats','الإحصائيات'],['epg','دليل البرامج'],['m3u','استيراد M3U']];
+const TABS = [['channels','القنوات'],['packages','الباقات'],['matches','المباريات'],['news','الأخبار'],['settings','الإعدادات'],['reports','البلاغات'],['stats','الإحصائيات'],['epg','دليل البرامج'],['m3u','استيراد M3U'],['migrate','نقل إلى Cloudflare']];
 function go(t){
   stopStats();
   localStorage.setItem('tab', t);
   $('#nav').innerHTML = TABS.map(([k,n]) => `<button class="${k===t?'on':''}" onclick="go('${k}')">${n}</button>`).join('');
   $('#view').innerHTML = '<p class="mu">جاري التحميل…</p>';
-  ({channels:()=>list(CH), packages:()=>list(PK), matches:()=>list(MT), movies:()=>list(MOVIES), series:()=>list(SERIES), import:viewImport, settings:viewSettings, news:viewNews, reports:viewReports, stats:viewStats, epg:viewEpg, m3u:viewM3u})[t]();
+  ({channels:()=>list(CH), packages:()=>list(PK), matches:()=>list(MT), movies:()=>list(MOVIES), series:()=>list(SERIES), import:viewImport, settings:viewSettings, news:viewNews, reports:viewReports, stats:viewStats, epg:viewEpg, m3u:viewM3u, migrate:viewMigrate})[t]();
 }
 
 // ---------------- قوائم عامة (قنوات / باقات / مباريات) ----------------
@@ -268,13 +268,19 @@ async function saveSet(){
 }
 
 // ---------------- البلاغات ----------------
+function cfReady(){ return !!(localStorage.getItem('cf_url') && localStorage.getItem('cf_tok')); }
+function statsSrc(){ return (localStorage.getItem('stats_src') === 'cf' && cfReady()) ? 'cf' : 'fb'; }
+function setSrc(v){ localStorage.setItem('stats_src', v); go(localStorage.getItem('tab') || 'stats'); }
+function srcBar(){
+  return `<div class="bar" style="gap:8px"><span class="mu">المصدر:</span><button class="btn ${statsSrc()==='fb'?'':'g'} s" onclick="setSrc('fb')">Firebase</button><button class="btn ${statsSrc()==='cf'?'':'g'} s" onclick="setSrc('cf')">Cloudflare</button><span class="mu" style="font-size:12px">الأجهزة بوضع Firebase تكتب هناك، وبوضع Cloudflare أو التلقائي تكتب على Cloudflare</span></div>`;
+}
 async function viewReports(){
-  const d = (await db.ref('reports').once('value')).val() || {};
+  const d = (statsSrc() === 'cf' ? (await cf('/admin/db/reports')) : (await db.ref('reports').once('value')).val()) || {};
   const rows = Object.entries(d).sort((a,b)=>((b[1].count||0)+(b[1].auto||0))-((a[1].count||0)+(a[1].auto||0)));
-  $('#view').innerHTML = `<div class="bar"><b>القنوات المبلّغ عنها (${rows.length})</b><button class="btn g s" onclick="viewReports()">تحديث</button></div>` +
+  $('#view').innerHTML = srcBar() + `<div class="bar"><b>القنوات المبلّغ عنها (${rows.length})</b><button class="btn g s" onclick="viewReports()">تحديث</button></div>` +
   (rows.map(([k,v]) => `<div class="card row"><div><b>${esc(v.name||k)}</b><small>بلاغات المشاهدين: ${v.count||0} · فشل تلقائي: ${v.auto||0}<br>آخر سبب: ${esc(v.reason||'-')} · ${fmt(v.last)}</small></div><button class="btn r s" onclick="rmReport('${esc(k)}')">تم الإصلاح</button></div>`).join('') || '<p class="mu">لا توجد بلاغات 👍</p>');
 }
-async function rmReport(k){ await db.ref('reports/'+k).remove(); viewReports(); }
+async function rmReport(k){ if(statsSrc()==='cf') await cf('/admin/db/reports/'+encodeURIComponent(k), {method:'DELETE'}); else await db.ref('reports/'+k).remove(); viewReports(); }
 
 // ---------------- الإحصائيات ----------------
 let statsOff = [];
@@ -283,10 +289,34 @@ function dayKey(){ const d=new Date(), p=n=>String(n).padStart(2,'0'); return d.
 function statRows(list, empty){
   return list.map((c,i)=>`<tr><td>${i+1}</td><td>${esc(c.name)}</td><td>${c.views!=null?c.views+' مشاهدة':''}</td><td class="mu">${c.n!=null?c.n+' مشاهد':Math.round((c.seconds||0)/60)+' د'}</td></tr>`).join('') || `<tr><td class="mu">${empty}</td></tr>`;
 }
-async function viewStats(){
+async function viewStatsCloud(){
   stopStats();
   const today = dayKey();
-  $('#view').innerHTML = `<div class="stat"><div class="card">المتصلون الآن<b id="s_on">…</b></div><div class="card">مستخدمو اليوم<b id="s_us">…</b></div><div class="card">مشاهدات اليوم<b id="s_vw">…</b></div></div>
+  $('#view').innerHTML = srcBar() + `<div class="stat"><div class="card">المتصلون الآن<b id="s_on">…</b></div><div class="card">مستخدمو اليوم<b id="s_us">…</b></div><div class="card">مشاهدات اليوم<b id="s_vw">…</b></div></div>
+  <div class="card"><b>يشاهدون الآن</b> <span class="mu" id="s_idle"></span><table id="s_now"></table></div>
+  <div class="card"><b>الأكثر مشاهدة اليوم</b> <span class="mu">(${today})</span><table id="s_today"></table></div>
+  <div class="card"><b>الأكثر مشاهدة (الإجمالي)</b><table id="s_all"></table></div>
+  <p class="mu" id="s_upd" style="text-align:center"></p>`;
+  const load = async () => {
+    try {
+      const d = await cf('/admin/stats?day=' + today);
+      $('#s_on').textContent = d.online; $('#s_us').textContent = d.users; $('#s_vw').textContent = d.views;
+      $('#s_idle').textContent = d.idle ? '· ' + d.idle + ' بدون قناة (في القوائم)' : '';
+      $('#s_now').innerHTML = statRows(d.watching || [], 'لا أحد يشاهد الآن');
+      $('#s_today').innerHTML = statRows(d.today || [], 'لا توجد مشاهدات اليوم بعد (تظهر بعد تحديث التطبيق)');
+      $('#s_all').innerHTML = statRows(d.all || [], 'لا توجد بيانات بعد');
+      $('#s_upd').textContent = 'آخر تحديث ' + new Date().toLocaleTimeString('ar-IQ') + ' · كل 10 ثوانٍ';
+    } catch (e) { $('#s_upd').textContent = 'تعذر الاتصال بـ Cloudflare: ' + e.message; }
+  };
+  load();
+  const iv = setInterval(load, 10000); statsOff.push(() => clearInterval(iv));
+  const dv = setInterval(() => { if (dayKey() !== today) viewStats(); }, 60000); statsOff.push(() => clearInterval(dv));
+}
+async function viewStats(){
+  if (statsSrc() === 'cf') return viewStatsCloud();
+  stopStats();
+  const today = dayKey();
+  $('#view').innerHTML = srcBar() + `<div class="stat"><div class="card">المتصلون الآن<b id="s_on">…</b></div><div class="card">مستخدمو اليوم<b id="s_us">…</b></div><div class="card">مشاهدات اليوم<b id="s_vw">…</b></div></div>
   <div class="card"><b>يشاهدون الآن</b> <span class="mu" id="s_idle"></span><table id="s_now"></table></div>
   <div class="card"><b>الأكثر مشاهدة اليوم</b> <span class="mu">(${today})</span><table id="s_today"></table></div>
   <div class="card"><b>الأكثر مشاهدة (الإجمالي)</b><table id="s_all"></table></div>
@@ -469,6 +499,116 @@ async function m3uImport(){
     await db.ref('channels').update(map);
     toast('تمت إضافة ' + sel.length + ' عنصر إلى «' + pkg + '»');
   }catch(e){ toast('فشل: ' + e.message); }
+}
+
+// ---------------- نقل قاعدة البيانات من Firebase إلى Cloudflare ----------------
+function cfBase(){ return (localStorage.getItem('cf_url') || '').trim().replace(/\/+$/, ''); }
+async function cf(path, opt){
+  const r = await fetch(cfBase() + path, {...(opt||{}), headers: {'authorization': 'Bearer ' + (localStorage.getItem('cf_tok') || ''), 'content-type': 'application/json'}});
+  const t = await r.text(); let j; try { j = JSON.parse(t); } catch(e) { j = t; }
+  if(!r.ok) throw new Error((j && j.error) || ('HTTP ' + r.status));
+  return j;
+}
+function cfSave(){ localStorage.setItem('cf_url', $('#cf_url').value.trim()); localStorage.setItem('cf_tok', $('#cf_tok').value.trim()); }
+function cfLog(m){ $('#cf_log').textContent += m + '\n'; }
+function viewMigrate(){
+  $('#view').innerHTML = `<div class="card"><b>نقل قاعدة البيانات إلى Cloudflare</b>
+  <p class="mu" style="line-height:1.8">ينقل كل الأقسام (الإعدادات، الباقات، القنوات، المباريات، الدليل، الأكواد، البلاغات، الإحصائيات...) بنفس هيكلها. يمكن تكراره: كل مرة يستبدل بيانات Cloudflare ببيانات Firebase الحالية.</p>
+  <label>رابط الـ Worker</label><input id="cf_url" placeholder="https://niyati-api.اسمك.workers.dev" value="${esc(localStorage.getItem('cf_url') || '')}">
+  <label>رمز الإدارة (ADMIN_TOKEN)</label><input id="cf_tok" type="password" value="${esc(localStorage.getItem('cf_tok') || '')}">
+  <div style="display:flex;gap:10px;margin-top:14px"><button class="btn g" onclick="cfTest()">اختبار الاتصال</button><button class="btn" onclick="cfMigrate()">نقل كل البيانات</button></div>
+  <label style="margin-top:18px;display:block">أو استيراد من ملف JSON (تصدير Firebase)</label><input id="cf_file" type="file" accept=".json,application/json">
+  <button class="btn" style="margin-top:12px;width:100%" onclick="cfImportFile()">استيراد من الملف</button>
+  <pre id="cf_log" class="mu" style="white-space:pre-wrap;margin-top:14px"></pre></div>`;
+}
+async function cfTest(){
+  cfSave(); $('#cf_log').textContent = '';
+  try { const r = await cf('/admin/ping'); cfLog('✓ الاتصال ناجح · نسخة البيانات ' + r.version); } catch(e) { cfLog('✗ ' + e.message); }
+}
+// writes a whole database tree to the Worker, node by node (big nodes in small pieces)
+async function cfImportTree(tree, log){
+  const skip = ['presence'];
+  for(const n of Object.keys(tree)){
+    const v = tree[n];
+    if(skip.includes(n)){ log('— ' + n + ': تم تجاوزه (بيانات مؤقتة)'); continue; }
+    if(v === null || typeof v !== 'object'){ log('⚠ ' + n + ': قيمة مفردة، تم تجاوزها'); continue; }
+    if(n === 'settings'){ await cf('/admin/import', {method:'POST', body: JSON.stringify({node:n, data:v})}); log('✓ ' + n); continue; }
+    const keys = Object.keys(v); let first = true;
+    for(let i = 0; i < keys.length; i += 40){
+      const chunk = {}; keys.slice(i, i + 40).forEach(k => chunk[k] = v[k]);
+      await cf('/admin/import', {method:'POST', body: JSON.stringify({node:n, data:chunk, merge:!first})});
+      first = false; log('… ' + n + ' ' + Math.min(i + 40, keys.length) + '/' + keys.length);
+    }
+    log('✓ ' + n + ' (' + keys.length + ')');
+  }
+  const c = await cf('/api/config');
+  log('\nتحقق: القنوات ' + Object.keys(c.channels || {}).length + ' · الباقات ' + Object.keys(c.packages || {}).length + ' · المباريات ' + Object.keys(c.matches || {}).length);
+}
+async function cfImportFile(){
+  cfSave(); $('#cf_log').textContent = '';
+  const f = $('#cf_file').files[0];
+  if(!f) return cfLog('اختر ملف JSON أولاً');
+  try {
+    const tree = JSON.parse(await f.text());
+    if(!tree || typeof tree !== 'object') throw new Error('الملف ليس بصيغة قاعدة Firebase');
+    cfLog('تمت قراءة الملف: ' + Object.keys(tree).join('، '));
+    if(!confirm('سيتم استبدال بيانات Cloudflare بمحتوى الملف. متابعة؟')) return;
+    await cfImportTree(tree, cfLog);
+  } catch(e) { cfLog('✗ فشل: ' + e.message); }
+}
+async function cfMigrate(){
+  cfSave(); $('#cf_log').textContent = '';
+  if(!confirm('سيتم استبدال بيانات Cloudflare ببيانات Firebase الحالية. متابعة؟')) return;
+  const nodes = ['settings','packages','channels','matches','epg','codes','reports','stats','movies','series'];
+  try {
+    for(const n of nodes){
+      let v = null;
+      try { v = (await db.ref(n).once('value')).val(); } catch(e) { cfLog('⚠ ' + n + ': تعذر القراءة (' + e.message + ')'); continue; }
+      if(v === null){ cfLog('— ' + n + ': فارغ'); continue; }
+      if(n === 'settings'){ await cf('/admin/import', {method:'POST', body: JSON.stringify({node:n, data:v})}); cfLog('✓ ' + n); continue; }
+      const keys = Object.keys(v); let first = true;
+      for(let i = 0; i < keys.length; i += 40){
+        const chunk = {}; keys.slice(i, i + 40).forEach(k => chunk[k] = v[k]);
+        await cf('/admin/import', {method:'POST', body: JSON.stringify({node:n, data:chunk, merge:!first})});
+        first = false; cfLog('… ' + n + ' ' + Math.min(i + 40, keys.length) + '/' + keys.length);
+      }
+      cfLog('✓ ' + n + ' (' + keys.length + ')');
+    }
+    const c = await cf('/api/config');
+    cfLog('\nتحقق: القنوات ' + Object.keys(c.channels || {}).length + ' · الباقات ' + Object.keys(c.packages || {}).length + ' · المباريات ' + Object.keys(c.matches || {}).length);
+  } catch(e) { cfLog('✗ فشل: ' + e.message); }
+}
+
+// ---------------- مزامنة تلقائية من Firebase إلى Cloudflare (أثناء فتح اللوحة) ----------------
+async function cfPushNode(n, v){
+  if (v === null || typeof v !== 'object') { await cf('/admin/db/' + n, {method:'DELETE'}); return; }
+  if (n === 'settings') { await cf('/admin/import', {method:'POST', body: JSON.stringify({node:n, data:v})}); return; }
+  const keys = Object.keys(v); let first = true;
+  for (let i = 0; i < keys.length; i += 40) {
+    const chunk = {}; keys.slice(i, i + 40).forEach(k => chunk[k] = v[k]);
+    await cf('/admin/import', {method:'POST', body: JSON.stringify({node:n, data:chunk, merge:!first})});
+    first = false;
+  }
+}
+let mirrorOn = false;
+function startMirror(){
+  if (mirrorOn || !cfReady()) return;
+  mirrorOn = true;
+  let el = document.getElementById('mirror');
+  if (!el) { el = document.createElement('div'); el.id = 'mirror'; el.style.cssText = 'position:fixed;bottom:8px;left:12px;font-size:12px;color:#94a3b8;z-index:5'; document.body.appendChild(el); }
+  const say = m => { el.textContent = m; };
+  say('مزامنة Cloudflare: تعمل');
+  const timers = {}, firstDone = {};
+  ['settings','packages','channels','matches','epg'].forEach(n => {
+    db.ref(n).on('value', s => {
+      if (!firstDone[n]) { firstDone[n] = true; return; }   // the first call is the data that already exists
+      clearTimeout(timers[n]);
+      timers[n] = setTimeout(async () => {
+        try { say('مزامنة ' + n + '…'); await cfPushNode(n, s.val()); say('مزامنة Cloudflare ✓ ' + n + ' · ' + new Date().toLocaleTimeString('ar-IQ')); }
+        catch (e) { say('✗ فشلت مزامنة ' + n + ': ' + e.message); }
+      }, 3000);
+    });
+  });
 }
 
 async function importEpg(){
