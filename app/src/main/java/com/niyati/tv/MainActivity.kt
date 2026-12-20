@@ -3888,6 +3888,11 @@ class MainActivity : Activity() {
 
     private fun resumeCloud() {
 
+        if (cloudStatsOn() && presenceStarted) {
+            mainHandler.removeCallbacks(cloudHeartbeat)
+            mainHandler.post(cloudHeartbeat)
+        }
+
         if (!cloudStarted) {
             return
         }
@@ -3899,6 +3904,12 @@ class MainActivity : Activity() {
     }
 
     private fun pauseCloud() {
+
+        mainHandler.removeCallbacks(cloudHeartbeat)
+
+        if (cloudStatsOn() && presenceStarted) {
+            sendHeartbeat(true)
+        }
         mainHandler.removeCallbacks(cloudRunnable)
         mainHandler.removeCallbacks(cloudEpgRunnable)
     }
@@ -10633,11 +10644,88 @@ class MainActivity : Activity() {
         channel.name.map { if (it in ".$#[]/") '_' else it }.joinToString("").take(80)
 
     // online viewers: /presence/<device> exists while the app is connected
+    // =========================
+    // Cloudflare: who is watching, statistics and reports (no Firebase connection)
+    // =========================
+
+    private fun cloudStatsOn(): Boolean = prefs.getInt("data_mode", 0) != 0
+
+    private var lastHeartbeatAt = 0L
+    private var presenceStarted = false
+
+    private val cloudHeartbeat = object : Runnable {
+        override fun run() {
+            sendHeartbeat(false)
+            mainHandler.postDelayed(this, 2 * 60 * 1000L)
+        }
+    }
+
+    private fun cloudPost(path: String, json: JSONObject) {
+
+        ioExecutor.execute {
+
+            var connection: HttpURLConnection? = null
+
+            try {
+
+                connection = URL(cloudUrl + path).openConnection() as HttpURLConnection
+
+                connection.requestMethod = "POST"
+
+                connection.connectTimeout = 8000
+
+                connection.readTimeout = 8000
+
+                connection.doOutput = true
+
+                connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+
+                connection.outputStream.use { it.write(json.toString().toByteArray(Charsets.UTF_8)) }
+
+                connection.responseCode
+
+            } catch (_: Exception) {
+
+            } finally {
+
+                connection?.disconnect()
+            }
+        }
+    }
+
+    // presence: every 2 minutes and when the channel changes (not more than every 20 seconds)
+    private fun sendHeartbeat(bye: Boolean) {
+
+        lastHeartbeatAt = SystemClock.elapsedRealtime()
+
+        try {
+
+            cloudPost(
+                "/api/hb",
+                JSONObject()
+                    .put("id", deviceId())
+                    .put("ch", playingChannel?.name ?: "")
+                    .put("bye", bye)
+            )
+
+        } catch (_: Exception) {
+        }
+    }
+
     private fun startPresence() {
 
         mainHandler.removeCallbacks(watchFlushRunnable)
 
         mainHandler.postDelayed(watchFlushRunnable, 5 * 60 * 1000L)
+
+        presenceStarted = true
+
+        // Cloudflare mode: a small message every 2 minutes instead of a permanent connection
+        if (cloudStatsOn()) {
+            mainHandler.removeCallbacks(cloudHeartbeat)
+            mainHandler.post(cloudHeartbeat)
+            return
+        }
 
         try {
 
@@ -10683,6 +10771,15 @@ class MainActivity : Activity() {
     }
 
     private fun updatePresenceChannel() {
+
+        if (cloudStatsOn()) {
+
+            if (SystemClock.elapsedRealtime() - lastHeartbeatAt > 20_000L) {
+                sendHeartbeat(false)
+            }
+
+            return
+        }
 
         try {
             rootRef.child("presence").child(deviceId()).child("ch").setValue(playingChannel?.name ?: "")
@@ -10738,6 +10835,27 @@ class MainActivity : Activity() {
         } else {
             watchChannel = null
             watchViewCounted = false
+        }
+
+        if (cloudStatsOn()) {
+
+            try {
+
+                cloudPost(
+                    "/api/watch",
+                    JSONObject()
+                        .put("id", deviceId())
+                        .put("key", statKey(channel))
+                        .put("name", channel.name)
+                        .put("seconds", seconds)
+                        .put("view", if (countView) 1 else 0)
+                        .put("day", todayKey())
+                )
+
+            } catch (_: Exception) {
+            }
+
+            return
         }
 
         try {
@@ -11336,7 +11454,23 @@ class MainActivity : Activity() {
 
         prefs.edit().putLong(prefKey, now).apply()
 
-        try {
+        if (cloudStatsOn()) {
+
+            try {
+
+                cloudPost(
+                    "/api/report",
+                    JSONObject()
+                        .put("key", key)
+                        .put("name", channel.name)
+                        .put("reason", reason)
+                        .put("auto", auto)
+                )
+
+            } catch (_: Exception) {
+            }
+
+        } else try {
 
             rootRef.child("reports").child(key).updateChildren(
                 mapOf<String, Any>(
@@ -12976,7 +13110,8 @@ class MainActivity : Activity() {
 
         try {
 
-            if (::database.isInitialized) {
+            // only if Firebase was really used (in Cloudflare mode it is never opened)
+            if (::database.isInitialized && (firebaseStarted || prefs.getInt("data_mode", 0) == 0)) {
                 database.goOffline()
                 dbOffline = true
             }
@@ -12986,9 +13121,6 @@ class MainActivity : Activity() {
     }
 
     override fun onStart() {
-
-        resumeCloud()
-
 
         resumeCloud()
 
@@ -13038,9 +13170,6 @@ class MainActivity : Activity() {
         pauseCloud()
 
 
-        pauseCloud()
-
-
         super.onStop()
 
         mainHandler.postDelayed(goOfflineRunnable, 45_000L)
@@ -13065,9 +13194,6 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-
-        pauseCloud()
-
 
         pauseCloud()
 
