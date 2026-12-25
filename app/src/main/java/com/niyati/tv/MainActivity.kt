@@ -88,6 +88,7 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
@@ -2784,6 +2785,128 @@ class MainActivity : Activity() {
     }
 
 
+    // =========================
+    // Internet speed and stream quality (small card in the corner of the player)
+    // =========================
+
+    private var speedEnabled = true
+
+    private val speedDot: View by lazy {
+        View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.GRAY)
+            }
+        }
+    }
+
+    private val speedText: TextView by lazy { label("", 10f, white, true) }
+
+    private val speedCard: LinearLayout by lazy {
+
+        LinearLayout(this).apply {
+
+            orientation = LinearLayout.HORIZONTAL
+
+            gravity = Gravity.CENTER_VERTICAL
+
+            setPadding(dp(9), dp(3), dp(10), dp(3))
+
+            background =
+                GradientDrawable().apply {
+                    cornerRadius = dp(12).toFloat()
+                    setColor(Color.argb(175, 4, 6, 18))
+                    setStroke(dp(1), Color.argb(60, 255, 255, 255))
+                }
+
+            visibility = View.GONE
+
+            addView(speedDot, lp(dp(7), dp(7)))
+
+            addView(speedText, lp(wrap, wrap).apply { setMargins(dp(6), 0, 0, 0) })
+        }
+    }
+
+    private val speedRunnable = object : Runnable {
+        override fun run() {
+            updateSpeed()
+            mainHandler.postDelayed(this, 2000L)
+        }
+    }
+
+    private fun updateSpeed() {
+
+        val show = speedEnabled && !playingWeb && playingChannel != null && player.playbackState != Player.STATE_IDLE
+
+        speedCard.visibility = if (show) View.VISIBLE else View.GONE
+
+        if (!show) {
+            return
+        }
+
+        val bps = DefaultBandwidthMeter.getSingletonInstance(this).bitrateEstimate
+
+        val streamBps = (player.videoFormat?.bitrate ?: 0).coerceAtLeast(0)
+
+        val buffering = player.playbackState == Player.STATE_BUFFERING && playbackStarted
+
+        val ratio = if (streamBps > 0) bps.toDouble() / streamBps else 4.0
+
+        val quality: String
+        val color: Int
+
+        when {
+            buffering || ratio < 1.3 -> {
+                quality = "ضعيفة"
+                color = Color.rgb(239, 68, 68)
+            }
+            ratio < 2.5 -> {
+                quality = "متوسطة"
+                color = Color.rgb(250, 204, 21)
+            }
+            else -> {
+                quality = "ممتازة"
+                color = Color.rgb(52, 211, 153)
+            }
+        }
+
+        speedText.text = String.format(Locale.US, "%.1f Mbps  ·  ", bps / 1_000_000.0) + quality
+
+        (speedDot.background as? GradientDrawable)?.setColor(color)
+    }
+
+    private fun toggleSpeed() {
+
+        speedEnabled = !speedEnabled
+
+        prefs.edit().putBoolean("show_speed", speedEnabled).apply()
+
+        updateSpeed()
+    }
+
+    // a soft fade (with a small rise) when a page or a window opens; not in light mode
+    private fun fadeIn(view: View, rise: Int = 0) {
+
+        view.animate().cancel()
+
+        if (lightMode) {
+            view.alpha = 1f
+            view.translationY = 0f
+            return
+        }
+
+        view.alpha = 0f
+
+        view.translationY = dp(rise).toFloat()
+
+        view.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setDuration(230)
+            .setInterpolator(android.view.animation.DecelerateInterpolator())
+            .start()
+    }
+
     private fun moveVideoTo(container: FrameLayout) {
 
         (playerView.parent as? ViewGroup)?.removeView(playerView)
@@ -2795,6 +2918,8 @@ class MainActivity : Activity() {
         (brandMark.parent as? ViewGroup)?.removeView(brandMark)
 
         (playerNewsBar.parent as? ViewGroup)?.removeView(playerNewsBar)
+
+        (speedCard.parent as? ViewGroup)?.removeView(speedCard)
 
         // order: ExoPlayer video, then WebView, then the status overlay on top
         container.addView(
@@ -2835,6 +2960,17 @@ class MainActivity : Activity() {
             playerNewsBar,
             4,
             FrameLayout.LayoutParams(matchParent, dp(if (smallPlayer) 22 else 38), Gravity.BOTTOM)
+        )
+
+        // internet speed card (top right)
+        speedText.textSize = if (smallPlayer) 9f else 11f
+
+        container.addView(
+            speedCard,
+            5,
+            FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.RIGHT).apply {
+                setMargins(0, dp(if (smallPlayer) 6 else 12), dp(if (smallPlayer) 8 else 16), 0)
+            }
         )
 
         updatePlayerNews()
@@ -3641,7 +3777,8 @@ class MainActivity : Activity() {
     private fun createChannelRow(
         channel: Channel,
         number: Int,
-        accent: Accent
+        accent: Accent,
+        guide: Boolean = false
     ): ChannelRow {
 
         val card = TvCard(accent, 46, 34)
@@ -3740,7 +3877,7 @@ class MainActivity : Activity() {
             // a match of today on this channel replaces "live broadcast"
             val match = if (hasUrl) matchForChannel(channel) else null
 
-            val epg = if (hasUrl) epgNowText(channel) else null
+            val epg = if (hasUrl) (if (guide) (epgLine(channel) ?: epgNowText(channel)) else epgNowText(channel)) else null
 
             card.subView.text =
                 when {
@@ -3861,6 +3998,8 @@ class MainActivity : Activity() {
 
     private fun startData() {
 
+        speedEnabled = prefs.getBoolean("show_speed", true)
+
         showSkeleton(packagesList, 6)
 
         showSkeleton(channelsList, 7)
@@ -3888,6 +4027,9 @@ class MainActivity : Activity() {
 
     private fun resumeCloud() {
 
+        mainHandler.removeCallbacks(speedRunnable)
+        mainHandler.postDelayed(speedRunnable, 2000L)
+
         if (cloudStatsOn() && presenceStarted) {
             mainHandler.removeCallbacks(cloudHeartbeat)
             mainHandler.post(cloudHeartbeat)
@@ -3904,6 +4046,8 @@ class MainActivity : Activity() {
     }
 
     private fun pauseCloud() {
+
+        mainHandler.removeCallbacks(speedRunnable)
 
         mainHandler.removeCallbacks(cloudHeartbeat)
 
@@ -5475,6 +5619,8 @@ class MainActivity : Activity() {
 
         menuOverlay.visibility = View.VISIBLE
 
+        fadeIn(menuOverlay, 14)
+
         first?.requestFocus()
     }
 
@@ -5856,7 +6002,7 @@ class MainActivity : Activity() {
 
         titleCol.setPadding(dp(10), 0, 0, 0)
 
-        titleCol.addView(label("القنوات", 18f, white, true), lp(matchParent, wrap))
+        titleCol.addView(label("دليل القنوات", 18f, white, true), lp(matchParent, wrap))
 
         panelSub = label("", 11f, cyan)
 
@@ -5925,7 +6071,7 @@ class MainActivity : Activity() {
 
         list.forEachIndexed { i, channel ->
 
-            val row = createChannelRow(channel, i + 1, accent)
+            val row = createChannelRow(channel, i + 1, accent, true)
 
             row.setPlaying(channel == playingChannel)
 
@@ -6111,6 +6257,8 @@ class MainActivity : Activity() {
         section("التنقل")
 
         row("🔔", "أصوات التنقل", "", { toggleUiSound(); uiSound }, uiSound, null)
+
+        row("📶", "عرض سرعة الإنترنت", "", { toggleSpeed(); speedEnabled }, speedEnabled, null)
 
         section("الحساب والجهاز")
 
@@ -6310,6 +6458,8 @@ class MainActivity : Activity() {
         fullscreenContainer.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
 
         menuOverlay.visibility = View.VISIBLE
+
+        fadeIn(menuOverlay, 14)
 
         first?.requestFocus()
     }
@@ -6686,6 +6836,8 @@ class MainActivity : Activity() {
         fullscreenContainer.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
 
         noticeOverlay.visibility = View.VISIBLE
+
+        fadeIn(noticeOverlay, 14)
 
         first?.requestFocus()
     }
@@ -11603,6 +11755,8 @@ class MainActivity : Activity() {
 
         liveHost.visibility = if (index == 0) View.VISIBLE else View.GONE
 
+        fadeIn(if (index == 0) liveHost else homeHost, 16)
+
         if (index == 0) {
 
             if (playingChannel == null) {
@@ -12214,6 +12368,8 @@ class MainActivity : Activity() {
         normalScreen.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
 
         telegramOverlay.visibility = View.VISIBLE
+
+        fadeIn(telegramOverlay, 14)
 
         telegramClose.requestFocus()
     }
@@ -12924,6 +13080,8 @@ class MainActivity : Activity() {
 
         fullscreenContainer.visibility = View.VISIBLE
 
+        fadeIn(fullscreenContainer)
+
         applyControllerMode()
 
         playerView.controllerShowTimeoutMs = 4000
@@ -12991,6 +13149,8 @@ class MainActivity : Activity() {
         fullscreenContainer.visibility = View.GONE
 
         normalScreen.visibility = View.VISIBLE
+
+        fadeIn(normalScreen)
 
         showSystemBars()
 
