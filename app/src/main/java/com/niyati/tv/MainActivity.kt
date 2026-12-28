@@ -214,7 +214,13 @@ class MainActivity : Activity() {
         val isNew: Boolean = false,
         val audios: List<AudioItem> = emptyList(),
         val epgId: String = "",
-        val isVod: Boolean = false
+        val isVod: Boolean = false,
+        // the logo over the video (from the control panel)
+        val wmImg: String = "",
+        val wmX: Int = 90,
+        val wmY: Int = 8,
+        val wmSize: Int = 14,
+        val wmAlpha: Int = 85
     )
 
     // one program of the TV guide
@@ -1331,6 +1337,9 @@ class MainActivity : Activity() {
     }
 
     private fun playWeb(channel: Channel, rawUrl: String) {
+
+        // no logo over the YouTube / Facebook pages
+        applyWatermark(null)
 
         val host = hostOf(rawUrl)
 
@@ -2884,6 +2893,154 @@ class MainActivity : Activity() {
         updateSpeed()
     }
 
+    // =========================
+    // Channel logo over the video (image, place and size are set per channel in the control panel)
+    // =========================
+
+    private val watermarkView: ImageView by lazy {
+        ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            visibility = View.GONE
+            isClickable = false
+            isFocusable = false
+        }
+    }
+
+    private val wmCache =
+        object : LruCache<String, Bitmap>(6 * 1024 * 1024) {
+            override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+        }
+
+    private var wmChannel: Channel? = null
+
+    private fun fetchBitmap(urlString: String, maxPx: Int): Bitmap? {
+
+        var connection: HttpURLConnection? = null
+
+        return try {
+
+            connection = URL(urlString).openConnection() as HttpURLConnection
+
+            connection.connectTimeout = 8000
+
+            connection.readTimeout = 12000
+
+            if (connection.responseCode !in 200..299) {
+                return null
+            }
+
+            val bytes = connection.inputStream.use { it.readBytes() }
+
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+
+            var sample = 1
+
+            while (bounds.outWidth / sample > maxPx || bounds.outHeight / sample > maxPx) {
+                sample *= 2
+            }
+
+            BitmapFactory.decodeByteArray(
+                bytes,
+                0,
+                bytes.size,
+                BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+            )
+
+        } catch (_: Exception) {
+
+            null
+
+        } finally {
+
+            connection?.disconnect()
+        }
+    }
+
+    private fun applyWatermark(channel: Channel?) {
+
+        wmChannel = channel
+
+        val id = channel?.wmImg.orEmpty()
+
+        if (channel == null || id.isEmpty()) {
+            watermarkView.visibility = View.GONE
+            return
+        }
+
+        val url = if (id.startsWith("http", ignoreCase = true)) id else "$cloudUrl/img/$id"
+
+        val cached = wmCache.get(url)
+
+        if (cached != null) {
+            showWatermark(channel, cached)
+            return
+        }
+
+        ioExecutor.execute {
+
+            val bitmap = fetchBitmap(url, 700)
+
+            if (bitmap != null) {
+
+                wmCache.put(url, bitmap)
+
+                mainHandler.post {
+                    if (wmChannel === channel) {
+                        showWatermark(channel, bitmap)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun showWatermark(channel: Channel, bitmap: Bitmap) {
+
+        watermarkView.setImageBitmap(bitmap)
+
+        watermarkView.alpha = channel.wmAlpha.coerceIn(10, 100) / 100f
+
+        positionWatermark()
+
+        watermarkView.visibility = View.VISIBLE
+    }
+
+    // place = percent of the free space, size = percent of the player width
+    private fun positionWatermark() {
+
+        val channel = wmChannel ?: return
+
+        val parent = watermarkView.parent as? View ?: return
+
+        val bitmap = (watermarkView.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap ?: return
+
+        val pw = parent.width
+
+        val ph = parent.height
+
+        if (pw == 0 || ph == 0) {
+            parent.post { positionWatermark() }
+            return
+        }
+
+        val w = (pw * channel.wmSize.coerceIn(4, 60) / 100f).toInt().coerceAtLeast(1)
+
+        val h = (w * bitmap.height.toFloat() / bitmap.width).toInt().coerceAtLeast(1)
+
+        val left = ((pw - w).coerceAtLeast(0) * channel.wmX.coerceIn(0, 100) / 100f).toInt()
+
+        val top = ((ph - h).coerceAtLeast(0) * channel.wmY.coerceIn(0, 100) / 100f).toInt()
+
+        watermarkView.layoutParams =
+            FrameLayout.LayoutParams(w, h, Gravity.TOP or Gravity.LEFT).apply {
+                setMargins(left, top, 0, 0)
+            }
+    }
+
     // a soft fade (with a small rise) when a page or a window opens; not in light mode
     private fun fadeIn(view: View, rise: Int = 0) {
 
@@ -2920,6 +3077,8 @@ class MainActivity : Activity() {
         (playerNewsBar.parent as? ViewGroup)?.removeView(playerNewsBar)
 
         (speedCard.parent as? ViewGroup)?.removeView(speedCard)
+
+        (watermarkView.parent as? ViewGroup)?.removeView(watermarkView)
 
         // order: ExoPlayer video, then WebView, then the status overlay on top
         container.addView(
@@ -2972,6 +3131,11 @@ class MainActivity : Activity() {
                 setMargins(0, dp(if (smallPlayer) 6 else 12), dp(if (smallPlayer) 8 else 16), 0)
             }
         )
+
+        // the channel logo over the video
+        container.addView(watermarkView, 6, FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.LEFT))
+
+        container.post { positionWatermark() }
 
         updatePlayerNews()
     }
@@ -4502,7 +4666,12 @@ class MainActivity : Activity() {
                     backups = collectBackups(child),
                     isNew = isNewChannel(child),
                     audios = collectAudios(child),
-                    epgId = child.readString("epgId") ?: ""
+                    epgId = child.readString("epgId") ?: "",
+                wmImg = child.child("wm").readString("img") ?: "",
+                wmX = child.child("wm").readInt("x", 90),
+                wmY = child.child("wm").readInt("y", 8),
+                wmSize = child.child("wm").readInt("size", 14),
+                wmAlpha = child.child("wm").readInt("alpha", 85)
                 )
             )
         }
@@ -4814,6 +4983,8 @@ class MainActivity : Activity() {
         updateNowPlaying(channel)
 
         requestPlayerGlow(channel.logo)
+
+        applyWatermark(channel)
 
         startSource(channel, savedServerIndex(channel))
     }
