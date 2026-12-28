@@ -103,7 +103,7 @@ const PK = {path:'packages', title:'الباقات', key:v=>clean(v.name), field
   row:v=>[v.name, (v.enabled===false?'معطلة':'ظاهرة')+' · ترتيب '+(v.order??'-')]};
 const CH = {path:'channels', title:'القنوات', fields:[
   {k:'name',l:'اسم القناة',t:'text',req:1},{k:'group',l:'الباقة',t:'pkg',req:1},
-  {k:'url',l:'الرابط (السيرفر 1). يمكن إضافة اسم بآخره: الرابط##FHD 1080',t:'text',req:1},{k:'url2',l:'السيرفر 2',t:'text'},{k:'url3',l:'السيرفر 3',t:'text'},{k:'url4',l:'السيرفر 4',t:'text'},{k:'url5',l:'السيرفر 5',t:'text'},{k:'backups',l:'روابط إضافية (جودات أخرى أو سيرفرات): سطر لكل رابط بصيغة  الرابط##الاسم  مثال: https://x.com/hd.m3u8##سيرفر 1 · HD 720',t:'qlinks'},
+  {k:'url',l:'الرابط (السيرفر 1). يمكن إضافة اسم بآخره: الرابط##FHD 1080',t:'text',req:1},{k:'url2',l:'السيرفر 2',t:'text'},{k:'url3',l:'السيرفر 3',t:'text'},{k:'url4',l:'السيرفر 4',t:'text'},{k:'url5',l:'السيرفر 5',t:'text'},{k:'backups',l:'روابط إضافية (جودات أخرى أو سيرفرات): سطر لكل رابط بصيغة  الرابط##الاسم  مثال: https://x.com/hd.m3u8##سيرفر 1 · HD 720',t:'qlinks'},{k:'wm',l:'الشعار فوق البث لهذه القناة (يحتاج ربط Cloudflare)',t:'wm'},
   {k:'logo',l:'رابط الشعار',t:'text'},{k:'order',l:'الترتيب',t:'num'},{k:'enabled',l:'مفعّلة',t:'bool',d:true},{k:'new',l:'علامة «جديد»',t:'bool'},
   {k:'userAgent',l:'User-Agent (اختياري)',t:'text'},{k:'referer',l:'Referer (اختياري)',t:'text'},{k:'epgId',l:'معرّف دليل البرامج (EPG)',t:'text'},
   {k:'audios',l:'قنوات صوتية (المعلقين)',t:'audios'}],
@@ -149,6 +149,10 @@ function field(f, v){
   else if (f.t==='chan') inner = `<input id="${id}" list="dl_${id}" value="${esc(val)}"><datalist id="dl_${id}">${CHN.map(c=>`<option value="${esc(c)}">`).join('')}</datalist>`;
   else if (f.t==='sel') inner = `<select id="${id}">${f.o.map(o=>`<option value="${o[0]}" ${o[0]===val?'selected':''}>${o[1]}</option>`).join('')}</select>`;
   else if (f.t==='area') inner = `<textarea id="${id}">${esc(val)}</textarea>`;
+  else if (f.t==='wm'){
+    WMS[id] = Object.assign({img:'', x:90, y:8, size:14, alpha:85}, (val && typeof val==='object') ? val : {});
+    inner = wmHtml(id); setTimeout(() => wmUpdate(id), 0);
+  }
   else if (f.t==='qlinks'){ inner=`<textarea id="${id}" style="min-height:150px;direction:ltr;font-size:13px" placeholder="https://x.com/hd.m3u8##سيرفر 1 · HD 720">${esc(Object.values(val&&typeof val==='object'?val:{}).join('\n'))}</textarea>` }
   else if (f.t==='eps'){ const arr=Object.values(val&&typeof val==='object'?val:{}).sort((a,b)=>((a.s||0)-(b.s||0))||((a.e||0)-(b.e||0)));
     inner=`<textarea id="${id}" style="min-height:220px;direction:ltr;font-size:13px" placeholder="1|1|الحلقة الأولى|https://.../1.mp4|45|https://.../thumb1.jpg">${esc(arr.map(e=>[e.s,e.e,e.title||'',e.url||'',e.duration||'',e.thumb||''].join('|')).join('\n'))}</textarea>` }
@@ -160,6 +164,7 @@ function field(f, v){
 function read(f){
   const id = 'f_' + f.k;
   if (f.t==='bool') return $('#'+id).checked;
+  if (f.t==='wm'){ const w = WMS[id]; return (w && w.img) ? {img:w.img, x:w.x, y:w.y, size:w.size, alpha:w.alpha} : null }
   if (f.t==='qlinks'){ const o={}; $('#'+id).value.split('\n').map(x=>x.trim()).filter(Boolean).forEach((x,i)=>{ o['b'+(i+1)]=x }); return Object.keys(o).length?o:null }
   if (f.t==='eps'){ const o={}; let n=0;
     $('#'+id).value.split('\n').forEach(line=>{ const p=line.split('|').map(x=>x.trim()); if(p.length<4||!p[3]) return;
@@ -609,6 +614,56 @@ function startMirror(){
       }, 3000);
     });
   });
+}
+
+// ---------------- رفع الصور + الشعار فوق البث ----------------
+let WMS = {};
+async function cfUploadImage(file, maxW){
+  const bmp = await createImageBitmap(file);
+  let scale = Math.min(1, maxW / bmp.width), q = 0.9, blob = null;
+  for (let i = 0; i < 8; i++) {
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(bmp.width * scale)); c.height = Math.max(1, Math.round(bmp.height * scale));
+    c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+    blob = await new Promise(r => c.toBlob(r, 'image/webp', q));
+    if (!blob || blob.type !== 'image/webp') blob = await new Promise(r => c.toBlob(r, 'image/png'));
+    if (blob.size <= 400000) break;
+    scale *= 0.8; q = Math.max(0.6, q - 0.1);
+  }
+  if (!blob || blob.size > 400000) throw new Error('الصورة كبيرة حتى بعد الضغط');
+  const b64 = await new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(String(fr.result).split(',')[1]); fr.onerror = rej; fr.readAsDataURL(blob); });
+  const r = await cf('/admin/image', {method:'POST', body: JSON.stringify({mime: blob.type, data: b64})});
+  return r.id;
+}
+function wmHtml(id){
+  const b = (t, js) => `<button type="button" class="btn g s" style="min-width:52px" onclick="${js}">${t}</button>`;
+  return `<div style="position:relative;width:100%;aspect-ratio:16/9;border-radius:14px;overflow:hidden;background:linear-gradient(180deg,#0b1a3a 0,#0a1226 28%,#1d6b36 29%,#16803f 100%);border:1px solid rgba(255,255,255,.15)"><img id="${id}_img" style="position:absolute;display:none;pointer-events:none" onload="wmUpdate('${id}')"></div>
+  <div id="${id}_st" class="mu" style="font-size:13px;margin:6px 0"></div>
+  <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">${b('⬅️',"wmMove('"+id+"',-2,0)")}${b('⬆️',"wmMove('"+id+"',0,-2)")}${b('⬇️',"wmMove('"+id+"',0,2)")}${b('➡️',"wmMove('"+id+"',2,0)")}<span style="width:12px"></span>${b('➖',"wmSize('"+id+"',-1)")}${b('➕',"wmSize('"+id+"',1)")}</div>
+  <label style="margin-top:8px">الشفافية</label><input type="range" min="10" max="100" value="${WMS[id].alpha}" oninput="wmAlpha('${id}',this.value)" style="padding:0">
+  <label style="margin-top:8px">اختر صورة من جهازك (تُضغط تلقائياً)</label><input type="file" accept="image/*" onchange="wmPick('${id}',this)">
+  <div style="margin-top:8px">${b('إزالة الشعار',"wmClear('"+id+"')")}</div>`;
+}
+function wmUpdate(id){
+  const w = WMS[id], im = document.getElementById(id + '_img'); if (!w || !im) return;
+  const st = document.getElementById(id + '_st');
+  if (!w.img) { im.style.display = 'none'; if (st) st.textContent = 'لا يوجد شعار'; return; }
+  const src = cfBase() + '/img/' + w.img; if (im.getAttribute('src') !== src) im.src = src;
+  const nw = im.naturalWidth || 1, nh = im.naturalHeight || 1, hPct = w.size * (nh / nw) * (16 / 9);
+  im.style.display = 'block'; im.style.width = w.size + '%';
+  im.style.left = ((100 - w.size) * w.x / 100) + '%'; im.style.top = (Math.max(0, 100 - hPct) * w.y / 100) + '%'; im.style.opacity = w.alpha / 100;
+  if (st) st.textContent = 'الأفقي ' + w.x + '% · العمودي ' + w.y + '% · الحجم ' + w.size + '% · الشفافية ' + w.alpha + '%';
+}
+function wmMove(id, dx, dy){ const w = WMS[id]; w.x = Math.max(0, Math.min(100, w.x + dx)); w.y = Math.max(0, Math.min(100, w.y + dy)); wmUpdate(id); }
+function wmSize(id, d){ const w = WMS[id]; w.size = Math.max(4, Math.min(60, w.size + d)); wmUpdate(id); }
+function wmAlpha(id, v){ WMS[id].alpha = Number(v); wmUpdate(id); }
+function wmClear(id){ WMS[id].img = ''; wmUpdate(id); }
+async function wmPick(id, input){
+  const f = input.files[0]; if (!f) return;
+  const st = document.getElementById(id + '_st');
+  if (!cfReady()) { if (st) st.textContent = 'اربط Cloudflare أولاً من تبويب «نقل إلى Cloudflare»'; return; }
+  try { if (st) st.textContent = 'جاري رفع الصورة…'; WMS[id].img = await cfUploadImage(f, 600); wmUpdate(id); toast('تم رفع الشعار، اضغط حفظ القناة'); }
+  catch (e) { if (st) st.textContent = '✗ ' + e.message; }
 }
 
 async function importEpg(){
