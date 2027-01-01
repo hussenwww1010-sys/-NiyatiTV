@@ -2913,7 +2913,7 @@ class MainActivity : Activity() {
 
     private var wmChannel: Channel? = null
 
-    private fun fetchBitmap(urlString: String, maxPx: Int): Bitmap? {
+    private fun fetchBitmap(urlString: String, maxPx: Int, keepAlpha: Boolean = true): Bitmap? {
 
         var connection: HttpURLConnection? = null
 
@@ -2947,7 +2947,7 @@ class MainActivity : Activity() {
                 bytes.size,
                 BitmapFactory.Options().apply {
                     inSampleSize = sample
-                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                    inPreferredConfig = if (keepAlpha) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
                 }
             )
 
@@ -4191,6 +4191,8 @@ class MainActivity : Activity() {
 
     private fun resumeCloud() {
 
+        updateLux()
+
         mainHandler.removeCallbacks(speedRunnable)
         mainHandler.postDelayed(speedRunnable, 2000L)
 
@@ -4210,6 +4212,9 @@ class MainActivity : Activity() {
     }
 
     private fun pauseCloud() {
+
+        mainHandler.removeCallbacks(luxRunnable)
+        mainHandler.removeCallbacks(eventRotate)
 
         mainHandler.removeCallbacks(speedRunnable)
 
@@ -4231,14 +4236,14 @@ class MainActivity : Activity() {
         firebaseStarted = true
 
         // keep only these nodes in the local cache (never the codes / stats / presence)
-        for (node in listOf("settings", "packages", "channels", "matches", "epg")) {
+        for (node in listOf("settings", "packages", "channels", "matches", "epg", "events", "backgrounds")) {
             try {
                 rootRef.child(node).keepSynced(true)
             } catch (_: Exception) {
             }
         }
 
-        for (key in listOf("settings", "packages", "channels", "matches", "epg")) {
+        for (key in listOf("settings", "packages", "channels", "matches", "epg", "events", "backgrounds")) {
 
             val listener =
                 object : ValueEventListener {
@@ -4324,7 +4329,7 @@ class MainActivity : Activity() {
 
             val root = JSONObject(text)
 
-            listOf("settings", "packages", "channels", "matches").associateWith { DbNode.fromJson(it, root.opt(it)) }
+            listOf("settings", "packages", "channels", "matches", "events", "backgrounds").associateWith { DbNode.fromJson(it, root.opt(it)) }
 
         } catch (_: Exception) {
 
@@ -4500,6 +4505,8 @@ class MainActivity : Activity() {
         updateMatches(parts["matches"])
 
         updateEpg(parts["epg"])
+
+        updateEvents()
 
 
         if (!parts.containsKey("channels") && !parts.containsKey("packages")) {
@@ -11922,6 +11929,12 @@ class MainActivity : Activity() {
 
         currentSection = index
 
+        updateLux()
+
+        if (index != -1) {
+            mainHandler.removeCallbacks(eventRotate)
+        }
+
         homeHost.visibility = if (index == -1) View.VISIBLE else View.GONE
 
         liveHost.visibility = if (index == 0) View.VISIBLE else View.GONE
@@ -12096,6 +12109,8 @@ class MainActivity : Activity() {
 
     private fun buildHomeHost() {
 
+        buildLuxLayer()
+
         homeHost = FrameLayout(this)
 
         normalScreen.addView(homeHost, lp(matchParent, 0, 1f))
@@ -12141,16 +12156,31 @@ class MainActivity : Activity() {
 
         column.clipChildren = false
 
-        // welcome
-        column.addView(
-            label("أهلاً بك في نياتي", if (phoneMode) 26f else 40f, white, true, Gravity.CENTER),
-            lp(matchParent, wrap).apply { setMargins(0, dp(if (phoneMode) 18 else 0), 0, 0) }
-        )
+        val hasEvents = events.isNotEmpty()
 
-        column.addView(
-            label("اختر ما تريد", if (phoneMode) 15f else 21f, gray, false, Gravity.CENTER),
-            lp(matchParent, wrap).apply { setMargins(0, dp(4), 0, dp(if (phoneMode) 14 else 32)) }
-        )
+        if (hasEvents) {
+
+            // the big banner of the featured events
+            column.addView(
+                buildEventBanner(),
+                lp(matchParent, dp(if (phoneMode) 190 else 250)).apply {
+                    setMargins(dp(if (phoneMode) 12 else 34), dp(if (phoneMode) 8 else 0), dp(if (phoneMode) 12 else 34), dp(if (phoneMode) 6 else 18))
+                }
+            )
+
+        } else {
+
+            // welcome
+            column.addView(
+                label("أهلاً بك في نياتي", if (phoneMode) 26f else 40f, white, true, Gravity.CENTER),
+                lp(matchParent, wrap).apply { setMargins(0, dp(if (phoneMode) 18 else 0), 0, 0) }
+            )
+
+            column.addView(
+                label("اختر ما تريد", if (phoneMode) 15f else 21f, gray, false, Gravity.CENTER),
+                lp(matchParent, wrap).apply { setMargins(0, dp(4), 0, dp(if (phoneMode) 14 else 32)) }
+            )
+        }
 
         val row = LinearLayout(this)
 
@@ -12161,7 +12191,7 @@ class MainActivity : Activity() {
         row.clipChildren = false
 
         items.forEach { (section, title, subtitle) ->
-            row.addView(homeCard(section, title, subtitle))
+            row.addView(homeCard(section, title, subtitle, hasEvents))
         }
 
         column.addView(row, lp(matchParent, wrap))
@@ -12182,10 +12212,16 @@ class MainActivity : Activity() {
 
             homeHost.addView(column, FrameLayout.LayoutParams(matchParent, wrap, Gravity.CENTER))
         }
+
+        if (hasEvents && currentSection == -1) {
+            startEventRotate()
+        } else {
+            mainHandler.removeCallbacks(eventRotate)
+        }
     }
 
     // big card: icon, name, count. The focused one grows and its LED light starts to run
-    private fun homeCard(section: Int, title: String, subtitle: String): View {
+    private fun homeCard(section: Int, title: String, subtitle: String, compact: Boolean = false): View {
 
         val first: Int
         val second: Int
@@ -12228,11 +12264,11 @@ class MainActivity : Activity() {
 
         card.setColors(first, second)
 
-        card.orientation = LinearLayout.VERTICAL
+        card.orientation = if (compact) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
 
-        card.gravity = Gravity.CENTER
+        card.gravity = if (compact) Gravity.CENTER_VERTICAL else Gravity.CENTER
 
-        card.setPadding(dp(20), dp(20), dp(20), dp(20))
+        card.setPadding(dp(if (compact) 18 else 20), dp(if (compact) 12 else 20), dp(if (compact) 18 else 20), dp(if (compact) 12 else 20))
 
         card.isClickable = true
 
@@ -12267,20 +12303,44 @@ class MainActivity : Activity() {
 
         disc.addView(
             icon,
-            FrameLayout.LayoutParams(dp(if (phoneMode) 30 else 44), dp(if (phoneMode) 30 else 44), Gravity.CENTER)
+            FrameLayout.LayoutParams(dp(if (compact) 26 else if (phoneMode) 30 else 44), dp(if (compact) 26 else if (phoneMode) 30 else 44), Gravity.CENTER)
         )
 
-        card.addView(disc, lp(dp(if (phoneMode) 60 else 92), dp(if (phoneMode) 60 else 92)))
+        if (compact) {
 
-        card.addView(
-            label(title, if (phoneMode) 20f else 26f, white, true, Gravity.CENTER),
-            lp(matchParent, wrap).apply { topMargin = dp(if (phoneMode) 8 else 18) }
-        )
+            // the name on the left, the round icon on the right
+            val texts = LinearLayout(this)
 
-        card.addView(label(subtitle, if (phoneMode) 13f else 15f, dimWhite, false, Gravity.CENTER), lp(matchParent, wrap))
+            texts.orientation = LinearLayout.VERTICAL
+
+            texts.addView(label(title, if (phoneMode) 17f else 21f, white, true), lp(matchParent, wrap))
+
+            texts.addView(label(subtitle, if (phoneMode) 12f else 14f, dimWhite, false), lp(matchParent, wrap))
+
+            card.addView(texts, lp(0, wrap, 1f))
+
+            card.addView(disc, lp(dp(if (phoneMode) 46 else 56), dp(if (phoneMode) 46 else 56)).apply { setMargins(dp(12), 0, 0, 0) })
+
+        } else {
+
+            card.addView(disc, lp(dp(if (phoneMode) 60 else 92), dp(if (phoneMode) 60 else 92)))
+
+            card.addView(
+                label(title, if (phoneMode) 20f else 26f, white, true, Gravity.CENTER),
+                lp(matchParent, wrap).apply { topMargin = dp(if (phoneMode) 8 else 18) }
+            )
+
+            card.addView(label(subtitle, if (phoneMode) 13f else 15f, dimWhite, false, Gravity.CENTER), lp(matchParent, wrap))
+        }
 
         card.layoutParams =
-            if (phoneMode) {
+            if (compact) {
+                if (phoneMode) {
+                    lp(matchParent, dp(78)).apply { setMargins(dp(12), dp(6), dp(12), dp(6)) }
+                } else {
+                    lp(dp(330), dp(96)).apply { setMargins(dp(14), dp(8), dp(14), dp(8)) }
+                }
+            } else if (phoneMode) {
                 lp(matchParent, dp(150)).apply { setMargins(dp(14), dp(8), dp(14), dp(8)) }
             } else {
                 lp(dp(250), dp(330)).apply { setMargins(dp(18), dp(10), dp(18), dp(10)) }
@@ -12314,6 +12374,514 @@ class MainActivity : Activity() {
         }
 
         return card
+    }
+
+    // =========================
+    // Featured events (big banner on the start page) and the luxury display mode
+    // =========================
+
+    private class EventItem(
+        val key: String,
+        val title: String,
+        val sub: String,
+        val desc: String,
+        val img: String,
+        val channel: String,
+        val start: Long,
+        val order: Int
+    )
+
+    private var events: List<EventItem> = emptyList()
+    private var backgrounds: List<String> = emptyList()
+    private var luxMode = false
+    private var luxSeconds = 9
+    private var eventIndex = 0
+    private var bannerShow: ((Int) -> Unit)? = null
+
+    private val eventCache =
+        object : LruCache<String, Bitmap>(10 * 1024 * 1024) {
+            override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+        }
+
+    private val luxCache =
+        object : LruCache<String, Bitmap>(12 * 1024 * 1024) {
+            override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+        }
+
+    private val eventRotate = object : Runnable {
+        override fun run() {
+
+            if (events.size > 1 && currentSection == -1 && !isFullscreen && !telegramOpen() && !menuOpen()) {
+                bannerShow?.invoke((eventIndex + 1) % events.size)
+            }
+
+            mainHandler.postDelayed(this, 7000L)
+        }
+    }
+
+    private fun startEventRotate() {
+
+        mainHandler.removeCallbacks(eventRotate)
+
+        if (events.size > 1) {
+            mainHandler.postDelayed(eventRotate, 7000L)
+        }
+    }
+
+    private fun updateEvents() {
+
+        val now = System.currentTimeMillis() + serverOffset
+
+        val list =
+            (parts["events"]?.children ?: emptyList()).mapNotNull { c ->
+
+                if (!c.readBool("enabled", true)) {
+                    return@mapNotNull null
+                }
+
+                val title = c.readString("title") ?: return@mapNotNull null
+
+                val start = (c.child("start").value as? Number)?.toLong() ?: 0L
+
+                // an event disappears 4 hours after it starts
+                if (start > 0L && now > start + 4 * 3600 * 1000L) {
+                    return@mapNotNull null
+                }
+
+                EventItem(
+                    c.key ?: title,
+                    title,
+                    c.readString("sub") ?: "",
+                    c.readString("desc") ?: "",
+                    c.readString("img") ?: "",
+                    c.readString("channel") ?: "",
+                    start,
+                    c.readInt("order", 999)
+                )
+
+            }.sortedWith(compareBy({ it.order }, { it.start }))
+
+        val bg =
+            (parts["backgrounds"]?.children ?: emptyList())
+                .filter { it.readBool("enabled", true) }
+                .sortedBy { it.readInt("order", 999) }
+                .mapNotNull { it.readString("img") }
+
+        val st = parts["settings"]
+
+        val lux = st?.readBool("luxMode", false) ?: false
+
+        val seconds = (st?.readInt("luxSeconds", 9) ?: 9).coerceIn(4, 30)
+
+        fun sig(l: List<EventItem>) =
+            l.joinToString("|") { "${it.key}${it.title}${it.sub}${it.desc}${it.img}${it.channel}${it.start}${it.order}" }
+
+        val eventsChanged = sig(list) != sig(events)
+
+        val luxChanged = lux != luxMode || seconds != luxSeconds || bg != backgrounds
+
+        events = list
+
+        backgrounds = bg
+
+        luxMode = lux
+
+        luxSeconds = seconds
+
+        if (eventsChanged) {
+
+            if (eventIndex >= events.size) {
+                eventIndex = 0
+            }
+
+            if (::homeHost.isInitialized && currentSection == -1) {
+                renderHome()
+            }
+        }
+
+        if (luxChanged) {
+            updateLux()
+        }
+    }
+
+    private fun eventTimeText(start: Long): String {
+
+        if (start <= 0L) {
+            return ""
+        }
+
+        val now = System.currentTimeMillis() + serverOffset
+
+        if (now >= start) {
+            return "مباشر الآن"
+        }
+
+        val cal = java.util.Calendar.getInstance()
+
+        cal.timeInMillis = start
+
+        val time = String.format(Locale.US, "%02d:%02d", cal.get(java.util.Calendar.HOUR_OF_DAY), cal.get(java.util.Calendar.MINUTE))
+
+        fun dayStart(ms: Long): Long {
+            val c = java.util.Calendar.getInstance()
+            c.timeInMillis = ms
+            c.set(java.util.Calendar.HOUR_OF_DAY, 0)
+            c.set(java.util.Calendar.MINUTE, 0)
+            c.set(java.util.Calendar.SECOND, 0)
+            c.set(java.util.Calendar.MILLISECOND, 0)
+            return c.timeInMillis
+        }
+
+        val diff = Math.round((dayStart(start) - dayStart(now)) / 86_400_000.0).toInt()
+
+        return when (diff) {
+            0 -> "اليوم  $time"
+            1 -> "غداً  $time"
+            else -> "${cal.get(java.util.Calendar.DAY_OF_MONTH)}/${cal.get(java.util.Calendar.MONTH) + 1}  $time"
+        }
+    }
+
+    // opens the channel of the event in the full screen
+    private fun watchEvent(event: EventItem) {
+
+        val target = event.channel.trim()
+
+        val channel =
+            channels.firstOrNull { channelKey(it) == target || it.name.equals(target, ignoreCase = true) }
+
+        if (channel == null) {
+            Toast.makeText(this, "القناة غير متاحة الآن", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        switchSection(0)
+
+        playChannel(channel)
+
+        enterFullscreen()
+    }
+
+    private fun buildEventBanner(): View {
+
+        val banner = FrameLayout(this)
+
+        banner.background =
+            GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(bgMid, bgTop)).apply {
+                cornerRadius = dp(28).toFloat()
+                setStroke(dp(1), Color.argb(60, 255, 255, 255))
+            }
+
+        roundOutline(banner, 28)
+
+        val image = ImageView(this)
+
+        image.scaleType = ImageView.ScaleType.CENTER_CROP
+
+        banner.addView(image, FrameLayout.LayoutParams(matchParent, matchParent))
+
+        val scrim = View(this)
+
+        scrim.background =
+            GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(Color.argb(10, 4, 6, 18), Color.argb(130, 4, 6, 18), Color.argb(240, 4, 6, 18))
+            )
+
+        banner.addView(scrim, FrameLayout.LayoutParams(matchParent, matchParent))
+
+        val column = LinearLayout(this)
+
+        column.orientation = LinearLayout.VERTICAL
+
+        column.gravity = Gravity.CENTER_VERTICAL or Gravity.RIGHT
+
+        column.setPadding(dp(26), dp(14), dp(26), dp(14))
+
+        val tag = label("", if (phoneMode) 12f else 15f, white, true, Gravity.CENTER)
+
+        tag.setPadding(dp(14), dp(2), dp(14), dp(2))
+
+        val title = label("", if (phoneMode) 21f else 34f, white, true, Gravity.RIGHT, 2)
+
+        val sub = label("", if (phoneMode) 13f else 18f, cyan, true, Gravity.RIGHT)
+
+        val desc = label("", if (phoneMode) 12f else 14f, dimWhite, false, Gravity.RIGHT, 2)
+
+        column.addView(tag, lp(wrap, wrap))
+
+        column.addView(title, lp(matchParent, wrap).apply { topMargin = dp(6) })
+
+        column.addView(sub, lp(matchParent, wrap))
+
+        column.addView(desc, lp(matchParent, wrap).apply { topMargin = dp(4) })
+
+        val watch =
+            actionButton("▶  شاهد الآن", true) {
+                events.getOrNull(eventIndex)?.let { watchEvent(it) }
+            }
+
+        column.addView(watch, lp(wrap, dp(if (phoneMode) 40 else 46)).apply { topMargin = dp(12) })
+
+        val textWidth = (resources.displayMetrics.widthPixels * (if (phoneMode) 0.92f else 0.58f)).toInt()
+
+        banner.addView(column, FrameLayout.LayoutParams(textWidth, matchParent, Gravity.RIGHT))
+
+        // dots (which event is shown)
+        val dots = LinearLayout(this)
+
+        dots.orientation = LinearLayout.HORIZONTAL
+
+        banner.addView(
+            dots,
+            FrameLayout.LayoutParams(wrap, wrap, Gravity.BOTTOM or Gravity.LEFT).apply { setMargins(dp(20), 0, 0, dp(14)) }
+        )
+
+        fun setImage(bitmap: Bitmap) {
+
+            image.setImageBitmap(bitmap)
+
+            if (lightMode) {
+                image.alpha = 1f
+            } else {
+                image.alpha = 0f
+                image.animate().alpha(1f).setDuration(450).start()
+            }
+        }
+
+        fun show(index: Int) {
+
+            val event = events.getOrNull(index) ?: return
+
+            eventIndex = index
+
+            val time = eventTimeText(event.start)
+
+            tag.text = if (time.isNotEmpty()) time else "حدث مميز"
+
+            tag.background =
+                GradientDrawable().apply {
+                    cornerRadius = dp(14).toFloat()
+                    setColor(if (time == "مباشر الآن") Color.rgb(220, 38, 38) else Color.argb(120, 0, 180, 216))
+                }
+
+            title.text = event.title
+
+            sub.text = event.sub
+
+            sub.visibility = if (event.sub.isBlank()) View.GONE else View.VISIBLE
+
+            desc.text = event.desc
+
+            desc.visibility = if (event.desc.isBlank()) View.GONE else View.VISIBLE
+
+            dots.removeAllViews()
+
+            if (events.size > 1) {
+                events.indices.forEach { i ->
+                    val dot = View(this)
+                    dot.background =
+                        GradientDrawable().apply {
+                            shape = GradientDrawable.OVAL
+                            setColor(if (i == index) Color.WHITE else Color.argb(90, 255, 255, 255))
+                        }
+                    dots.addView(dot, lp(dp(if (i == index) 18 else 8), dp(8)).apply { setMargins(dp(3), 0, dp(3), 0) })
+                }
+            }
+
+            if (event.img.isEmpty()) {
+
+                image.setImageDrawable(null)
+
+            } else {
+
+                val url = "$cloudUrl/img/${event.img}"
+
+                val cached = eventCache.get(url)
+
+                if (cached != null) {
+
+                    setImage(cached)
+
+                } else {
+
+                    ioExecutor.execute {
+
+                        val bitmap = fetchBitmap(url, 1280, false)
+
+                        if (bitmap != null) {
+                            eventCache.put(url, bitmap)
+                            mainHandler.post { if (eventIndex == index) setImage(bitmap) }
+                        }
+                    }
+                }
+            }
+        }
+
+        watch.setOnKeyListener { _, keyCode, keyEvent ->
+
+            if (keyEvent.action == KeyEvent.ACTION_DOWN && events.size > 1) {
+
+                when (keyCode) {
+
+                    KeyEvent.KEYCODE_DPAD_LEFT -> {
+                        show((eventIndex - 1 + events.size) % events.size)
+                        true
+                    }
+
+                    KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                        show((eventIndex + 1) % events.size)
+                        true
+                    }
+
+                    else -> false
+                }
+
+            } else {
+
+                false
+            }
+        }
+
+        bannerShow = { i -> show(i) }
+
+        homeFirst = watch
+
+        show(eventIndex.coerceIn(0, (events.size - 1).coerceAtLeast(0)))
+
+        return banner
+    }
+
+    // ---- luxury display mode: big cinematic backgrounds behind the start page (TV only) ----
+
+    private lateinit var luxLayer: FrameLayout
+    private lateinit var luxA: ImageView
+    private lateinit var luxB: ImageView
+    private var luxFrontA = true
+    private var luxIndex = -1
+
+    private fun buildLuxLayer() {
+
+        luxLayer = FrameLayout(this)
+
+        luxLayer.visibility = View.GONE
+
+        luxA = ImageView(this)
+
+        luxB = ImageView(this)
+
+        for (v in listOf(luxA, luxB)) {
+            v.scaleType = ImageView.ScaleType.CENTER_CROP
+            v.alpha = 0f
+            luxLayer.addView(v, FrameLayout.LayoutParams(matchParent, matchParent))
+        }
+
+        val scrim = View(this)
+
+        scrim.background =
+            GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.argb(150, 4, 6, 18), Color.argb(80, 4, 6, 18), Color.argb(215, 4, 6, 18))
+            )
+
+        luxLayer.addView(scrim, FrameLayout.LayoutParams(matchParent, matchParent))
+
+        root.addView(luxLayer, minOf(1, root.childCount), FrameLayout.LayoutParams(matchParent, matchParent))
+    }
+
+    private val luxRunnable = object : Runnable {
+        override fun run() {
+            luxNext()
+            mainHandler.postDelayed(this, luxSeconds * 1000L)
+        }
+    }
+
+    private fun updateLux() {
+
+        if (!::luxLayer.isInitialized) {
+            return
+        }
+
+        val on = luxMode && !phoneMode && backgrounds.isNotEmpty() && currentSection == -1 && !isFullscreen
+
+        mainHandler.removeCallbacks(luxRunnable)
+
+        if (!on) {
+            luxLayer.visibility = View.GONE
+            return
+        }
+
+        if (luxLayer.visibility != View.VISIBLE) {
+            luxLayer.visibility = View.VISIBLE
+            luxIndex = -1
+        }
+
+        mainHandler.post(luxRunnable)
+    }
+
+    private fun luxNext() {
+
+        if (backgrounds.isEmpty()) {
+            return
+        }
+
+        luxIndex = (luxIndex + 1) % backgrounds.size
+
+        val url = "$cloudUrl/img/${backgrounds[luxIndex]}"
+
+        val cached = luxCache.get(url)
+
+        if (cached != null) {
+            luxShow(cached)
+            return
+        }
+
+        ioExecutor.execute {
+
+            val bitmap = fetchBitmap(url, 1280, false)
+
+            if (bitmap != null) {
+                luxCache.put(url, bitmap)
+                mainHandler.post { luxShow(bitmap) }
+            }
+        }
+    }
+
+    private fun luxShow(bitmap: Bitmap) {
+
+        val front = if (luxFrontA) luxA else luxB
+
+        val back = if (luxFrontA) luxB else luxA
+
+        luxFrontA = !luxFrontA
+
+        back.setImageBitmap(bitmap)
+
+        back.scaleX = 1f
+
+        back.scaleY = 1f
+
+        if (lightMode) {
+            back.alpha = 1f
+            front.alpha = 0f
+            return
+        }
+
+        back.alpha = 0f
+
+        back.animate().alpha(1f).setDuration(1100).start()
+
+        front.animate().alpha(0f).setDuration(1100).start()
+
+        // slow zoom while the picture is on screen
+        android.animation.ObjectAnimator.ofPropertyValuesHolder(
+            back,
+            android.animation.PropertyValuesHolder.ofFloat(View.SCALE_X, 1f, 1.08f),
+            android.animation.PropertyValuesHolder.ofFloat(View.SCALE_Y, 1f, 1.08f)
+        ).apply {
+            duration = (luxSeconds + 2) * 1000L
+            interpolator = android.view.animation.LinearInterpolator()
+            start()
+        }
     }
 
     // =========================
@@ -13253,6 +13821,8 @@ class MainActivity : Activity() {
 
         fadeIn(fullscreenContainer)
 
+        updateLux()
+
         applyControllerMode()
 
         playerView.controllerShowTimeoutMs = 4000
@@ -13322,6 +13892,8 @@ class MainActivity : Activity() {
         normalScreen.visibility = View.VISIBLE
 
         fadeIn(normalScreen)
+
+        updateLux()
 
         showSystemBars()
 
