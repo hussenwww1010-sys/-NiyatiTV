@@ -88,13 +88,13 @@ auth.onAuthStateChanged(u => {
 });
 
 // ---------------- التبويبات ----------------
-const TABS = [['channels','القنوات'],['packages','الباقات'],['matches','المباريات'],['news','الأخبار'],['settings','الإعدادات'],['reports','البلاغات'],['stats','الإحصائيات'],['epg','دليل البرامج'],['m3u','استيراد M3U'],['migrate','نقل إلى Cloudflare']];
+const TABS = [['channels','القنوات'],['packages','الباقات'],['matches','المباريات'],['news','الأخبار'],['settings','الإعدادات'],['reports','البلاغات'],['stats','الإحصائيات'],['epg','دليل البرامج'],['m3u','استيراد M3U'],['migrate','نقل إلى Cloudflare'],['events','الأحداث'],['backgrounds','الخلفيات الفخمة']];
 function go(t){
   stopStats();
   localStorage.setItem('tab', t);
   $('#nav').innerHTML = TABS.map(([k,n]) => `<button class="${k===t?'on':''}" onclick="go('${k}')">${n}</button>`).join('');
   $('#view').innerHTML = '<p class="mu">جاري التحميل…</p>';
-  ({channels:()=>list(CH), packages:()=>list(PK), matches:()=>list(MT), movies:()=>list(MOVIES), series:()=>list(SERIES), import:viewImport, settings:viewSettings, news:viewNews, reports:viewReports, stats:viewStats, epg:viewEpg, m3u:viewM3u, migrate:viewMigrate})[t]();
+  ({channels:()=>list(CH), packages:()=>list(PK), matches:()=>list(MT), movies:()=>list(MOVIES), series:()=>list(SERIES), import:viewImport, settings:viewSettings, news:viewNews, reports:viewReports, stats:viewStats, epg:viewEpg, m3u:viewM3u, migrate:viewMigrate, events:()=>list(EVENTS), backgrounds:()=>list(BACKGROUNDS)})[t]();
 }
 
 // ---------------- قوائم عامة (قنوات / باقات / مباريات) ----------------
@@ -128,6 +128,28 @@ const SERIES = {path:'series', title:'المسلسلات', fields:[...VODF,...VO
   {k:'episodes',l:'الحلقات: سطر لكل حلقة بهذا الشكل  الموسم|الحلقة|العنوان|الرابط|المدة بالدقائق|رابط الصورة',t:'eps'}],
   row:v=>[v.title, (v.genre||'-')+' · '+Object.keys(v.episodes||{}).length+' حلقة']};
 
+const EVENTS = {path:'events', title:'الأحداث المميزة', fields:[
+  {k:'title',l:'العنوان (مثل: الكلاسيكو)',t:'text',req:1},{k:'sub',l:'سطر ثانٍ (البطولة أو الملعب)',t:'text'},{k:'desc',l:'تفاصيل الحدث',t:'area'},
+  {k:'img',l:'صورة الحدث (عريضة، من جهازك)',t:'img',maxW:1280},{k:'channel',l:'القناة التي يفتحها زر «شاهد الآن»',t:'chan'},
+  {k:'start',l:'وقت البداية (يصير «مباشر الآن» عند حلوله، ويختفي بعد 4 ساعات)',t:'dt'},{k:'order',l:'الترتيب',t:'num'},{k:'enabled',l:'ظاهر',t:'bool',d:true}],
+  row:v=>[v.title, (v.start ? new Date(v.start).toLocaleString('ar-IQ') : 'بدون وقت') + (v.channel ? ' · ' + v.channel : '')]};
+const BACKGROUNDS = {path:'backgrounds', title:'الخلفيات الفخمة', fields:[
+  {k:'img',l:'الصورة (تُضغط تلقائياً)',t:'img',maxW:1600,req:1},{k:'title',l:'اسم للتمييز (اختياري)',t:'text'},{k:'order',l:'الترتيب',t:'num'},{k:'enabled',l:'ظاهرة',t:'bool',d:true}],
+  row:v=>[v.title || 'خلفية', v.enabled === false ? 'مخفية' : 'ظاهرة']};
+let IMGS = {};
+function dtVal(ms){ if(!ms) return ''; const d = new Date(Number(ms)), p = n => String(n).padStart(2, '0'); return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + 'T' + p(d.getHours()) + ':' + p(d.getMinutes()); }
+async function imgPick(id, input, maxW){
+  const f = input.files[0]; if(!f) return;
+  const st = document.getElementById(id + '_st');
+  if(!cfReady()){ st.textContent = 'اربط Cloudflare أولاً من تبويب «نقل إلى Cloudflare»'; return; }
+  try {
+    st.textContent = 'جاري رفع الصورة…'; IMGS[id] = await cfUploadImage(f, maxW || 1280);
+    const pv = document.getElementById(id + '_pv'); pv.src = cfBase() + '/img/' + IMGS[id]; pv.style.display = 'block';
+    st.textContent = '✓ تم الرفع، اضغط حفظ';
+  } catch(e) { st.textContent = '✗ ' + e.message; }
+}
+function imgClear(id){ IMGS[id] = ''; const pv = document.getElementById(id + '_pv'); if(pv) pv.style.display = 'none'; }
+
 let CFG, DATA = {}, PKG = [], CHN = [];
 async function list(cfg){
   CFG = cfg;
@@ -149,6 +171,11 @@ function field(f, v){
   else if (f.t==='chan') inner = `<input id="${id}" list="dl_${id}" value="${esc(val)}"><datalist id="dl_${id}">${CHN.map(c=>`<option value="${esc(c)}">`).join('')}</datalist>`;
   else if (f.t==='sel') inner = `<select id="${id}">${f.o.map(o=>`<option value="${o[0]}" ${o[0]===val?'selected':''}>${o[1]}</option>`).join('')}</select>`;
   else if (f.t==='area') inner = `<textarea id="${id}">${esc(val)}</textarea>`;
+  else if (f.t==='img'){
+    IMGS[id] = (typeof val === 'string') ? val : '';
+    inner = `<div style="display:flex;gap:12px;align-items:center"><img id="${id}_pv" style="width:132px;height:74px;object-fit:cover;border-radius:12px;background:#111;${IMGS[id] ? '' : 'display:none'}" src="${IMGS[id] ? cfBase() + '/img/' + IMGS[id] : ''}"><div style="flex:1"><input type="file" accept="image/*" onchange="imgPick('${id}',this,${f.maxW || 1280})"><div id="${id}_st" class="mu" style="font-size:13px;margin:4px 0"></div><button type="button" class="btn g s" onclick="imgClear('${id}')">إزالة الصورة</button></div></div>`;
+  }
+  else if (f.t==='dt'){ inner = `<input type="datetime-local" id="${id}" value="${dtVal(val)}">` }
   else if (f.t==='wm'){
     WMS[id] = Object.assign({img:'', x:90, y:8, size:14, alpha:85}, (val && typeof val==='object') ? val : {});
     inner = wmHtml(id); setTimeout(() => wmUpdate(id), 0);
@@ -164,6 +191,8 @@ function field(f, v){
 function read(f){
   const id = 'f_' + f.k;
   if (f.t==='bool') return $('#'+id).checked;
+  if (f.t==='img') return IMGS[id] || null;
+  if (f.t==='dt'){ const v = $('#'+id).value; return v ? new Date(v).getTime() : null }
   if (f.t==='wm'){ const w = WMS[id]; return (w && w.img) ? {img:w.img, x:w.x, y:w.y, size:w.size, alpha:w.alpha} : null }
   if (f.t==='qlinks'){ const o={}; $('#'+id).value.split('\n').map(x=>x.trim()).filter(Boolean).forEach((x,i)=>{ o['b'+(i+1)]=x }); return Object.keys(o).length?o:null }
   if (f.t==='eps'){ const o={}; let n=0;
@@ -247,7 +276,7 @@ const SET = [
  {k:'announcementEnabled',l:'إظهار إعلان',t:'bool'},{k:'announcementTitle',l:'عنوان الإعلان',t:'text'},{k:'announcementMessage',l:'نص الإعلان (أو رسالة الصيانة)',t:'area'},
  {k:'latestVersion',l:'آخر رقم إصدار (versionCode)',t:'num'},{k:'updateUrl',l:'رابط ملف التحديث (APK مباشر)',t:'text'},{k:'updateNotes',l:'ملاحظات التحديث',t:'area'},
  {k:'forceUpdate',l:'تحديث إجباري',t:'bool'},{k:'minVersion',l:'أقل إصدار مسموح',t:'num'},{k:'updateSha256',l:'SHA-256 للملف (اختياري)',t:'text'},
- {k:'userAgent',l:'User-Agent الافتراضي',t:'text'},{k:'telegramUrl',l:'رابط قناة تلكرام (مثل https://t.me/NAITI_Tv)',t:'text'},
+ {k:'userAgent',l:'User-Agent الافتراضي',t:'text'},{k:'telegramUrl',l:'رابط قناة تلكرام (مثل https://t.me/NAITI_Tv)',t:'text'},{k:'luxMode',l:'وضع العرض الفخم (خلفيات سينمائية بصفحة الترحيب على التلفزيون)',t:'bool'},{k:'luxSeconds',l:'مدة كل خلفية بالثواني (4 إلى 30)',t:'num'},
  {k:'weather_city',l:'مدينة الطقس',t:'text'},{k:'weather_lat',l:'خط العرض',t:'num'},{k:'weather_lon',l:'خط الطول',t:'num'}];
 async function viewSettings(){
   const v = (await db.ref('settings').once('value')).val() || {};
@@ -564,7 +593,7 @@ async function cfImportFile(){
 async function cfMigrate(){
   cfSave(); $('#cf_log').textContent = '';
   if(!confirm('سيتم استبدال بيانات Cloudflare ببيانات Firebase الحالية. متابعة؟')) return;
-  const nodes = ['settings','packages','channels','matches','epg','codes','reports','stats','movies','series'];
+  const nodes = ['settings','packages','channels','matches','epg','events','backgrounds','codes','reports','stats','movies','series'];
   try {
     for(const n of nodes){
       let v = null;
@@ -604,7 +633,7 @@ function startMirror(){
   const say = m => { el.textContent = m; };
   say('مزامنة Cloudflare: تعمل');
   const timers = {}, firstDone = {};
-  ['settings','packages','channels','matches','epg'].forEach(n => {
+  ['settings','packages','channels','matches','epg','events','backgrounds'].forEach(n => {
     db.ref(n).on('value', s => {
       if (!firstDone[n]) { firstDone[n] = true; return; }   // the first call is the data that already exists
       clearTimeout(timers[n]);
